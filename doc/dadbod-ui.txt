@@ -222,6 +222,18 @@ If you use Neovim, you can also use lua to define the connections:
 Currently, only difference between these two methods is that array ensures
 order, while order of connections with g:dbs as object has arbitrary order.
 
+						      *db-ui-schema-filter*
+In the array form (and in the connections file) a connection can list the
+schemas the drawer shows, with the `schemas` key (a list, or a comma
+separated string). Other schemas are not loaded at all for PostgreSQL and
+Oracle (the filter goes into the queries); for the other databases they are
+hidden after loading. Without the key every schema is shown.
+>
+  let g:dbs = [
+  \ { 'name': 'hmot', 'url': 'oracle://app@HMOT', 'schemas': ['SPU', 'BSY'] },
+  \ ]
+<
+
 If you use this method, make sure to `keep it out of version control` .
 One way to ensure it's not commited is to use `exrc` option, which allows
 creating project level vimrc to hold this configuration. After that, add that

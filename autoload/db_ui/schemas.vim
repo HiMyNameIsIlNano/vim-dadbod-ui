@@ -32,15 +32,21 @@ let s:postgres_list_schema_query = "
     \ FROM pg_catalog.pg_namespace
     \ WHERE nspname !~ '^pg_temp_'
     \   and pg_catalog.has_schema_privilege(current_user, nspname, 'USAGE')
+    \   /*schema_filter:nspname*/
     \ order by nspname"
 
+" `/*schema_filter:COLUMN*/` marks where the schema filter of a connection goes
+" (see db_ui#schemas#with_filter). Left as it is, it is only a comment.
 if empty(g:db_ui_use_postgres_views)
   let postgres_tables_and_views = "
-        \ SELECT table_schema, table_name FROM information_schema.tables ;"
+        \ SELECT table_schema, table_name FROM information_schema.tables
+        \ WHERE 1 = 1 /*schema_filter:table_schema*/ ;"
 else
   let postgres_tables_and_views = "
-        \ SELECT table_schema, table_name FROM information_schema.tables UNION ALL
-        \ select schemaname, matviewname from pg_matviews;"
+        \ SELECT table_schema, table_name FROM information_schema.tables
+        \ WHERE 1 = 1 /*schema_filter:table_schema*/ UNION ALL
+        \ select schemaname, matviewname from pg_matviews
+        \ WHERE 1 = 1 /*schema_filter:schemaname*/;"
 endif
 let s:postgres_tables_and_views = postgres_tables_and_views
 
@@ -137,17 +143,21 @@ function! s:get_oracle_queries()
   let schemes_query = "
       \SELECT /*csv*/ username
       \ FROM all_users U
-      \ WHERE 1 = 1 
+      \ WHERE 1 = 1 /*schema_filter:U.username*/
       \ " . common_condition . "
       \ ORDER BY username"
 
+  " the filter goes into both halves of the UNION, so Oracle reads only the
+  " wanted schemas instead of every table and view of the database
   let schemes_tables_query = "
       \SELECT /*csv*/ T.owner, T.table_name
       \ FROM (
       \ SELECT owner, table_name
       \ FROM all_tables
+      \ WHERE 1 = 1 /*schema_filter:owner*/
       \ UNION SELECT owner, view_name AS \"table_name\"
       \ FROM all_views
+      \ WHERE 1 = 1 /*schema_filter:owner*/
       \ ) T
       \ JOIN all_users U ON T.owner = U.username
       \ WHERE 1 = 1
@@ -269,6 +279,110 @@ endfunction
 function! db_ui#schemas#query(db, scheme, query) abort
   let result = call('db#systemlist', s:format_query(a:db, a:scheme, a:query))
   return map(result, {_, val -> substitute(val, "\r$", "", "")})
+endfunction
+
+function! s:quote_literal(value) abort
+  return "'" . substitute(a:value, "'", "''", 'g') . "'"
+endfunction
+
+" Put the schema filter of a connection into a query: every
+" `/*schema_filter:COLUMN*/` becomes `AND COLUMN IN ('A', 'B')`. Without a
+" filter the markers stay (they are comments). Queries without markers are
+" returned as they are; the drawer filters their result instead.
+function! db_ui#schemas#with_filter(query, schemas) abort
+  if empty(a:schemas)
+    return a:query
+  endif
+  let values = join(map(copy(a:schemas), {_, s -> s:quote_literal(s)}), ', ')
+  return substitute(a:query, '/\*schema_filter:\([^*]\+\)\*/', '\=" AND " . submatch(1) . " IN (" . values . ")"', 'g')
+endfunction
+
+function! s:collect_output(state, job_id, data, event) dict abort
+  let a:state.lines[-1] .= a:data[0]
+  call extend(a:state.lines, a:data[1:])
+endfunction
+
+function! s:job_exited(state, job_id, status, event) dict abort
+  let a:state.status = a:status
+  let a:state.done = 1
+endfunction
+
+" Run several queries of one connection at the same time and return their
+" results in the same order (each like db_ui#schemas#query). Every query starts
+" its own client process; for clients with a slow start (SQLcl, a JVM) running
+" them side by side instead of one after the other saves most of the time.
+" Neovim only; Vim runs them one after the other.
+" Optional 4th argument: { 'on_wait': Funcref }, called about once a second
+" while the queries run, with the seconds waited so far (progress messages).
+function! db_ui#schemas#query_all(db, scheme, queries, ...) abort
+  let On_wait = get(get(a:, 1, {}), 'on_wait', v:null)
+  if !has('nvim') || len(a:queries) < 2
+    return map(copy(a:queries), {_, q -> db_ui#schemas#query(a:db, a:scheme, q)})
+  endif
+
+  let states = []
+  try
+    for query in a:queries
+      let [cmd, input] = s:format_query(a:db, a:scheme, query)
+      let cmd = copy(cmd)
+      let env = {}
+      " same handling of an `env VAR=value cmd` prefix as vim-dadbod
+      if get(cmd, 0, '') ==# 'env'
+        call remove(cmd, 0)
+        while get(cmd, 0, '') =~# '^\w\+='
+          let env[matchstr(cmd[0], '^\w\+')] = matchstr(cmd[0], '=\zs.*')
+          call remove(cmd, 0)
+        endwhile
+      endif
+      let state = { 'lines': [''], 'status': -1, 'done': 0, 'job': 0 }
+      let state.job = jobstart(cmd, {
+            \ 'env': env,
+            \ 'on_stdout': function('s:collect_output', [state]),
+            \ 'on_stderr': function('s:collect_output', [state]),
+            \ 'on_exit': function('s:job_exited', [state]),
+            \ })
+      if state.job <= 0
+        throw 'DB: could not start ' . get(cmd, 0, '')
+      endif
+      if !empty(input)
+        call chansend(state.job, split(input, "\n", 1))
+      endif
+      call chanclose(state.job, 'stdin')
+      call add(states, state)
+    endfor
+
+    " wait in small steps, like vim-dadbod, so <C-c> can still interrupt
+    let started = reltime()
+    let reported = 0
+    while !empty(filter(copy(states), '!v:val.done'))
+      sleep 1m
+      let waited = float2nr(reltimefloat(reltime(started)))
+      if waited > reported && type(On_wait) == v:t_func
+        let reported = waited
+        call On_wait(waited)
+      endif
+    endwhile
+    let finished = 1
+  finally
+    if !exists('finished')
+      for state in states
+        if state.job > 0
+          silent! call jobstop(state.job)
+        endif
+      endfor
+    endif
+  endtry
+
+  let results = []
+  for state in states
+    let lines = state.lines
+    if !empty(lines) && empty(lines[-1])
+      call remove(lines, -1)
+    endif
+    let lines = state.status ? [] : lines
+    call add(results, map(lines, {_, val -> substitute(val, "\r$", "", "")}))
+  endfor
+  return results
 endfunction
 
 function db_ui#schemas#supports_schemes(scheme, parsed_url)

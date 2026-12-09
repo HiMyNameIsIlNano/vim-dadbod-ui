@@ -217,6 +217,7 @@ function! s:dbui.populate_dbs() abort
   for db in self.dbs_list
     let key_name = printf('%s_%s', db.name, db.source)
     if !has_key(self.dbs, key_name) || db.url !=? self.dbs[key_name].url
+          \ || get(db, 'schema_filter', []) !=# get(self.dbs[key_name], 'schema_filter', [])
       let new_entry = self.generate_new_db_entry(db)
       if !empty(new_entry)
         let self.dbs[key_name] = new_entry
@@ -257,6 +258,7 @@ function! s:dbui.generate_new_db_entry(db) abort
         \ 'name': a:db.name,
         \ 'key_name': printf('%s_%s', a:db.name, a:db.source),
         \ 'schema_support': 0,
+        \ 'schema_filter': get(a:db, 'schema_filter', []),
         \ 'quote': 0,
         \ 'default_scheme': '',
         \ 'filetype': ''
@@ -303,7 +305,7 @@ function! s:dbui.populate_from_global_variable() abort
   endif
 
   for db in g:dbs
-    call self.add_if_not_exists(db.name, self.resolve_url_global_variable(db.url), 'g:dbs')
+    call self.add_if_not_exists(db.name, self.resolve_url_global_variable(db.url), 'g:dbs', get(db, 'schemas', []))
   endfor
 
   return self
@@ -371,19 +373,30 @@ function! s:dbui.populate_from_connections_file() abort
   let file = db_ui#utils#readfile(self.connections_path)
 
   for conn in file
-    call self.add_if_not_exists(conn.name, conn.url, 'file')
+    call self.add_if_not_exists(conn.name, conn.url, 'file', get(conn, 'schemas', []))
   endfor
 
   return self
 endfunction
 
-function! s:dbui.add_if_not_exists(name, url, source) abort
+" The optional 4th argument is the list of schemas to show for this connection
+" (the `schemas` key of a g:dbs entry or of a connections file entry). Empty
+" means all schemas.
+function! s:dbui.add_if_not_exists(name, url, source, ...) abort
   let existing = get(filter(copy(self.dbs_list), 'v:val.name ==? a:name && v:val.source ==? a:source'), 0, {})
   if !empty(existing)
     return db_ui#notifications#warning(printf('Warning: Duplicate connection name "%s" in "%s" source. First one added has precedence.', a:name, a:source))
   endif
+  let schema_filter = get(a:, 1, [])
+  if type(schema_filter) == v:t_string
+    let schema_filter = split(schema_filter, '\s*,\s*')
+  endif
+  if type(schema_filter) != v:t_list
+    let schema_filter = []
+  endif
   return add(self.dbs_list, {
-        \ 'name': a:name, 'url': db_ui#resolve(a:url), 'source': a:source, 'key_name': printf('%s_%s', a:name, a:source)
+        \ 'name': a:name, 'url': db_ui#resolve(a:url), 'source': a:source, 'key_name': printf('%s_%s', a:name, a:source),
+        \ 'schema_filter': filter(map(copy(schema_filter), 'trim(v:val)'), '!empty(v:val)'),
         \ })
 endfunction
 

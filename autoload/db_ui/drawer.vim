@@ -627,12 +627,25 @@ function! s:drawer.populate_schemas(db) abort
     return a:db
   endif
   let scheme = db_ui#schemas#get(a:db.scheme)
-  let schemas = scheme.parse_results(db_ui#schemas#query(a:db, scheme, scheme.schemes_query), 1)
-  let tables = scheme.parse_results(db_ui#schemas#query(a:db, scheme, scheme.schemes_tables_query), 2)
-  let schemas = filter(schemas, {i, v -> !self._is_schema_ignored(v)})
+  " the schemas of this connection only (`schemas` key of the connection), put
+  " into the queries where the adapter supports it; both queries run at the
+  " same time
+  let schema_filter = get(a:db, 'schema_filter', [])
+  " the editor waits for the database client (seconds for SQLcl): say so, and count the seconds
+  let loading = 'Loading schemas and tables of '.a:db.name.'...'
+  call db_ui#notifications#info(loading)
+  redraw
+  let query_time = reltime()
+  let [schemas_result, tables_result] = db_ui#schemas#query_all(a:db, scheme, [
+        \ db_ui#schemas#with_filter(scheme.schemes_query, schema_filter),
+        \ db_ui#schemas#with_filter(scheme.schemes_tables_query, schema_filter),
+        \ ], { 'on_wait': { seconds -> [db_ui#notifications#info(printf('%s %ds', loading, seconds)), execute('redraw')] } })
+  let schemas = scheme.parse_results(schemas_result, 1)
+  let tables = scheme.parse_results(tables_result, 2)
+  let schemas = filter(schemas, {i, v -> !self._is_schema_ignored(v) && self._is_schema_wanted(a:db, v)})
   let tables_by_schema = {}
   for [scheme_name, table] in tables
-    if self._is_schema_ignored(scheme_name)
+    if self._is_schema_ignored(scheme_name) || !self._is_schema_wanted(a:db, scheme_name)
       continue
     endif
     if !has_key(tables_by_schema, scheme_name)
@@ -657,6 +670,8 @@ function! s:drawer.populate_schemas(db) abort
     let a:db.schemas.items[schema].tables.list = sort(get(tables_by_schema, schema, []))
     call self.populate_table_items(a:db.schemas.items[schema].tables)
   endfor
+  call db_ui#notifications#info(printf('Loaded %d schemas and %d tables of %s after %s sec.',
+        \ len(schemas), eval(join(map(values(tables_by_schema), 'len(v:val)'), '+') . '+0'), a:db.name, split(reltimestr(reltime(query_time)))[0]))
   return a:db
 endfunction
 
@@ -742,6 +757,13 @@ function! s:drawer._render_schemas_section(db) abort
     call self.add('Tables ('.len(a:db.tables.items).')', 'toggle', 'tables', self.get_toggle_icon('tables', a:db.tables), a:db.key_name, 1, { 'expanded': a:db.tables.expanded })
     call self.render_tables(a:db.tables, a:db, 'tables->items', 2, '')
   endif
+endfunction
+
+" True when the connection has no schema filter or the schema is in it
+" (case-insensitive). Applies to adapters whose queries have no filter marker.
+function! s:drawer._is_schema_wanted(db, schema_name) abort
+  let schema_filter = get(a:db, 'schema_filter', [])
+  return empty(schema_filter) || index(schema_filter, trim(a:schema_name), 0, 1) > -1
 endfunction
 
 function! s:drawer._is_schema_ignored(schema_name)
